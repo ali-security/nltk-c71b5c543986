@@ -1,9 +1,6 @@
 name: cffconvert
 
 on:
-  push:
-    paths:
-      - CITATION.cff
   workflow_dispatch:
 
 permissions:

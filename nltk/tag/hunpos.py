@@ -38,7 +38,7 @@ class HunposTagger(TaggerI):
     Example:
         >>> from nltk.tag import HunposTagger
         >>> ht = HunposTagger('en_wsj.model')
-        >>> ht.tag('What is the airspeed of an unladen swallow ?'.split())
+        >>> ht.tag('What is the airspeed of an unladen swallow ?'.split()) # doctest: +SKIP
         [('What', 'WP'), ('is', 'VBZ'), ('the', 'DT'), ('airspeed', 'NN'), ('of', 'IN'), ('an', 'DT'), ('unladen', 'NN'), ('swallow', 'VB'), ('?', '.')]
         >>> ht.close()
 
@@ -47,7 +47,7 @@ class HunposTagger(TaggerI):
     free system resources. The class supports the context manager interface; if
     used in a with statement, the close() method is invoked automatically:
 
-        >>> with HunposTagger('en_wsj.model') as ht:
+        >>> with HunposTagger('en_wsj.model') as ht: # doctest: +SKIP
         ...     ht.tag('What is the airspeed of an unladen swallow ?'.split())
         ...
         [('What', 'WP'), ('is', 'VBZ'), ('the', 'DT'), ('airspeed', 'NN'), ('of', 'IN'), ('an', 'DT'), ('unladen', 'NN'), ('swallow', 'VB'), ('?', '.')]

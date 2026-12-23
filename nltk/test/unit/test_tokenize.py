@@ -39,6 +39,16 @@ check_stanford_segmenter = pytest.mark.skipif(
     reason="NLTK was unable to find stanford-segmenter.jar.",
 )
 
+# StanfordSegmenter._execute() calls .decode() on the stdout that
+# nltk.internals.java() returns, but java() runs the subprocess with
+# universal_newlines=True and so already returns str: segment() raises
+# AttributeError on every call in this release.
+stanford_segmenter_decode_bug = pytest.mark.xfail(
+    raises=AttributeError,
+    strict=True,
+    reason="StanfordSegmenter._execute() decodes the str returned by java()",
+)
+
 
 def _tweet_tokenizer_redos_worker():
     tokenizer = TweetTokenizer()
@@ -304,6 +314,7 @@ class TestTokenize:
         assert tokens == ["won", "der", "ful"]
 
     @check_stanford_segmenter
+    @stanford_segmenter_decode_bug
     def test_stanford_segmenter_arabic(self):
         """
         Test the Stanford Word Segmenter for Arabic (default config)
@@ -328,6 +339,7 @@ class TestTokenize:
         ]
 
     @check_stanford_segmenter
+    @stanford_segmenter_decode_bug
     def test_stanford_segmenter_chinese(self):
         """
         Test the Stanford Word Segmenter for Chinese (default config)

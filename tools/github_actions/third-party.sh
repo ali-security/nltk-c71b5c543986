@@ -20,7 +20,7 @@ stanford_corenlp_package_zip_name="stanford-corenlp-4.5.1.zip"
 [[ ${stanford_corenlp_package_zip_name} =~ (.+)\.zip ]]
 stanford_corenlp_package_name=${BASH_REMATCH[1]}
 if [[ ! -d "${stanford_corenlp_package_name}" ]]; then
-    curl -L "https://nlp.stanford.edu/software/$stanford_corenlp_package_zip_name" -o "${stanford_corenlp_package_zip_name}"
+    curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "https://downloads.cs.stanford.edu/nlp/software/$stanford_corenlp_package_zip_name" -o "${stanford_corenlp_package_zip_name}"
     # wget -nv "https://nlp.stanford.edu/software/$stanford_corenlp_package_zip_name"
     unzip -q "${stanford_corenlp_package_zip_name}"
     rm "${stanford_corenlp_package_zip_name}"
@@ -33,7 +33,7 @@ stanford_parser_package_zip_name="stanford-parser-full-2018-10-17.zip"
 [[ ${stanford_parser_package_zip_name} =~ (.+)\.zip ]]
 stanford_parser_package_name=${BASH_REMATCH[1]}
 if [[ ! -d "${stanford_parser_package_name}" ]]; then
-    curl -L "https://nlp.stanford.edu/software/$stanford_parser_package_zip_name" -o "${stanford_parser_package_zip_name}"
+    curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "https://downloads.cs.stanford.edu/nlp/software/$stanford_parser_package_zip_name" -o "${stanford_parser_package_zip_name}"
     # wget -nv "https://nlp.stanford.edu/software/$stanford_parser_package_zip_name"
     unzip -q "${stanford_parser_package_zip_name}"
     rm "${stanford_parser_package_zip_name}"
@@ -46,7 +46,7 @@ stanford_tagger_package_zip_name="stanford-postagger-full-2018-10-16.zip"
 [[ ${stanford_tagger_package_zip_name} =~ (.+)\.zip ]]
 stanford_tagger_package_name=${BASH_REMATCH[1]}
 if [[ ! -d "${stanford_tagger_package_name}" ]]; then
-    curl -L "https://nlp.stanford.edu/software/$stanford_tagger_package_zip_name" -o "${stanford_tagger_package_zip_name}"
+    curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "https://downloads.cs.stanford.edu/nlp/software/$stanford_tagger_package_zip_name" -o "${stanford_tagger_package_zip_name}"
     # wget -nv "https://nlp.stanford.edu/software/$stanford_tagger_package_zip_name"
     unzip -q "${stanford_tagger_package_zip_name}"
     rm "${stanford_tagger_package_zip_name}"
@@ -55,17 +55,53 @@ fi
 
 # Download SENNA to $THIRD_PARTY_DIR/senna
 # senna_file_name=$(curl -s 'https://ronan.collobert.com/senna/download.html' | grep -o 'senna-v.*.tgz' | head -n1)
-if [[ "$(uname -s)" == "Linux" ]]; then
-    senna_file_name=$(curl -s 'https://ronan.collobert.com/senna/download.html' | grep -o 'senna-v.*.tgz' | head -n1)
-    senna_folder_name='senna'
-    if [[ ! -d "${senna_folder_name}" ]]; then
-        curl -L "https://ronan.collobert.com/senna/$senna_file_name" -o "${senna_file_name}"
-        # wget -nv "https://ronan.collobert.com/senna/$senna_file_name"
-        tar -xzf "${senna_file_name}"
-        rm "${senna_file_name}"
+# The SENNA tarball ships senna-linux64, senna-osx and senna-win32.exe, so it
+# is fetched on every OS (test_senna runs on all of them).
+senna_file_name=$(curl -s 'https://ronan.collobert.com/senna/download.html' | grep -o 'senna-v.*.tgz' | head -n1)
+senna_folder_name='senna'
+if [[ ! -d "${senna_folder_name}" ]]; then
+    curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "https://ronan.collobert.com/senna/$senna_file_name" -o "${senna_file_name}"
+    # wget -nv "https://ronan.collobert.com/senna/$senna_file_name"
+    tar -xzf "${senna_file_name}"
+    rm "${senna_file_name}"
+fi
+
+# Download the Stanford Word Segmenter to $THIRD_PARTY_DIR/stanford-segmenter
+# (test_tokenize segmenter tests). StanfordSegmenter looks up the jar under
+# the fixed name stanford-segmenter.jar.
+stanford_segmenter_package_zip_name="stanford-segmenter-2018-10-16.zip"
+[[ ${stanford_segmenter_package_zip_name} =~ (.+)\.zip ]]
+stanford_segmenter_package_name=${BASH_REMATCH[1]}
+if [[ ! -d "stanford-segmenter" ]]; then
+    curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "https://downloads.cs.stanford.edu/nlp/software/$stanford_segmenter_package_zip_name" -o "${stanford_segmenter_package_zip_name}"
+    unzip -q "${stanford_segmenter_package_zip_name}"
+    rm "${stanford_segmenter_package_zip_name}"
+    mv "${stanford_segmenter_package_name}" 'stanford-segmenter'
+    cp stanford-segmenter/stanford-segmenter-3.9.2.jar stanford-segmenter/stanford-segmenter.jar
+fi
+
+# Download HunPos and its English WSJ model to $THIRD_PARTY_DIR/hunpos
+# (nltk/tag/hunpos.py doctest). Only i386 binaries exist; the Linux one runs
+# with libc6-i386. The doctest locates hunpos-tag through POSIX `which`, which
+# NLTK does not use on Windows, and the macOS binary is a 32-bit Mach-O that
+# current macOS cannot execute, so it is fetched on Linux only.
+hunpos_base_url="https://storage.googleapis.com/google-code-archive-downloads/v2/code.google.com/hunpos"
+if [[ ! -d "hunpos" ]]; then
+    case "$(uname -s)" in
+        Linux)
+            curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "$hunpos_base_url/hunpos-1.0-linux.tgz" -o hunpos-1.0-linux.tgz
+            tar -xzf hunpos-1.0-linux.tgz
+            rm hunpos-1.0-linux.tgz
+            mv hunpos-1.0-linux hunpos
+            ;;
+        *)
+            echo "Skipping HunPos download on $(uname -s)"
+            ;;
+    esac
+    if [[ -d "hunpos" ]]; then
+        curl -L --fail --retry 5 --retry-all-errors --retry-delay 15 "$hunpos_base_url/en_wsj.model.gz" -o hunpos/en_wsj.model.gz
+        gunzip -f hunpos/en_wsj.model.gz
     fi
-else
-    echo "Skipping SENNA download on $(uname -s)"
 fi
 
 # Download PROVER9 to $THIRD_PARTY_DIR/prover9
