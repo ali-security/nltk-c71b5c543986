@@ -21,6 +21,7 @@ except ImportError:
     pass
 
 from nltk.parse import DependencyEvaluator, DependencyGraph, ParserI
+from nltk.pathsec import open as pathsec_open
 from nltk.picklesec import allowlisted_pickle_load
 
 # Modules whose globals a saved TransitionParser model legitimately needs. The
@@ -560,8 +561,12 @@ class TransitionParser(ParserI):
             )
 
             model.fit(x_train, y_train)
-            # Save the model to file name (as pickle)
-            pickle.dump(model, open(modelfile, "wb"))
+            # Save the model to file name (as pickle). ``modelfile`` is
+            # caller-supplied, so the write goes through the pathsec sandbox: a
+            # destination outside the allowed roots is refused before any bytes
+            # are written (GHSA-8mgp-746c-j5xp).
+            with pathsec_open(modelfile, "wb", context="TransitionParser.train") as f:
+                pickle.dump(model, f)
         finally:
             remove(input_file.name)
 
@@ -580,7 +585,10 @@ class TransitionParser(ParserI):
         # e.g. os.system -- raises UnpicklingError instead of executing. See
         # nltk/picklesec.py and huntr report
         # https://huntr.com/bounties/38abc191-0525-42a1-96fd-262c1c187012
-        with open(modelFile, "rb") as f:
+        # modelFile is caller-supplied, so the read goes through the pathsec
+        # sandbox first: an out-of-sandbox path is refused before it is opened
+        # (GHSA-8mgp-746c-j5xp).
+        with pathsec_open(modelFile, "rb", context="TransitionParser.parse") as f:
             model = allowlisted_pickle_load(
                 f,
                 allowed_modules=_MODEL_ALLOWED_MODULES,
@@ -773,6 +781,11 @@ def demo():
     A. Check the ARC-STANDARD training
     >>> import tempfile
     >>> import os
+    >>> import nltk.data
+    >>> _model_dir = tempfile.mkdtemp(prefix='nltk_tp_demo_')
+    >>> nltk.data.path.append(_model_dir)
+    >>> std_model = os.path.join(_model_dir, 'temp.arcstd.model')
+    >>> eager_model = os.path.join(_model_dir, 'temp.arceager.model')
     >>> input_file = tempfile.NamedTemporaryFile(prefix='transition_parse.train', dir=tempfile.gettempdir(), delete=False)
 
     >>> parser_std = TransitionParser('arc-standard')
@@ -781,7 +794,7 @@ def demo():
      Number of valid (projective) examples : 1
     SHIFT, LEFTARC:ATT, SHIFT, LEFTARC:SBJ, SHIFT, SHIFT, LEFTARC:ATT, SHIFT, SHIFT, SHIFT, LEFTARC:ATT, RIGHTARC:PC, RIGHTARC:ATT, RIGHTARC:OBJ, SHIFT, RIGHTARC:PU, RIGHTARC:ROOT, SHIFT
 
-    >>> parser_std.train([gold_sent],'temp.arcstd.model', verbose=False)
+    >>> parser_std.train([gold_sent], std_model, verbose=False)
      Number of training examples : 1
      Number of valid (projective) examples : 1
     >>> input_file.close()
@@ -796,7 +809,7 @@ def demo():
      Number of valid (projective) examples : 1
     SHIFT, LEFTARC:ATT, SHIFT, LEFTARC:SBJ, RIGHTARC:ROOT, SHIFT, LEFTARC:ATT, RIGHTARC:OBJ, RIGHTARC:ATT, SHIFT, LEFTARC:ATT, RIGHTARC:PC, REDUCE, REDUCE, REDUCE, RIGHTARC:PU
 
-    >>> parser_eager.train([gold_sent],'temp.arceager.model', verbose=False)
+    >>> parser_eager.train([gold_sent], eager_model, verbose=False)
      Number of training examples : 1
      Number of valid (projective) examples : 1
 
@@ -807,20 +820,22 @@ def demo():
 
     A. Check the ARC-STANDARD parser
 
-    >>> result = parser_std.parse([gold_sent], 'temp.arcstd.model')
+    >>> result = parser_std.parse([gold_sent], std_model)
     >>> de = DependencyEvaluator(result, [gold_sent])
     >>> de.eval() >= (0, 0)
     True
 
     B. Check the ARC-EAGER parser
-    >>> result = parser_eager.parse([gold_sent], 'temp.arceager.model')
+    >>> result = parser_eager.parse([gold_sent], eager_model)
     >>> de = DependencyEvaluator(result, [gold_sent])
     >>> de.eval() >= (0, 0)
     True
 
     Remove test temporary files
-    >>> remove('temp.arceager.model')
-    >>> remove('temp.arcstd.model')
+    >>> remove(eager_model)
+    >>> remove(std_model)
+    >>> os.rmdir(_model_dir)
+    >>> nltk.data.path.remove(_model_dir)
 
     Note that result is very poor because of only one training example.
     """

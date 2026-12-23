@@ -65,6 +65,8 @@ from nltk.classify.megam import call_megam, parse_megam_weights, write_megam_fil
 from nltk.classify.tadm import call_tadm, parse_tadm_weights, write_tadm_file
 from nltk.classify.util import CutoffChecker, accuracy, log_likelihood
 from nltk.data import gzip_open_unicode
+from nltk.pathsec import open as pathsec_open
+from nltk.pathsec import validate_path
 from nltk.probability import DictionaryProbDist
 from nltk.util import OrderedDict
 
@@ -1588,18 +1590,25 @@ def save_maxent_params(wgt, mpg, lab, aon, tab_dir="/tmp"):
     from nltk.tabdata import MaxentEncoder
 
     menc = MaxentEncoder()
+    # ``tab_dir`` is caller-supplied, so validate it against the pathsec sandbox
+    # before creating anything, and write every parameter file through
+    # ``pathsec.open`` (which re-validates and, on POSIX, refuses a symlink or
+    # hardlink planted at the destination). An outside-root directory is refused
+    # instead of being written to (GHSA-8mgp-746c-j5xp).
+    validate_path(tab_dir, context="save_maxent_params")
     if not isdir(tab_dir):
         mkdir(tab_dir)
 
     print(f"Saving Maxent parameters in {tab_dir}")
 
-    with open(f"{tab_dir}/weights.txt", "w") as f:
+    ctx = "save_maxent_params"
+    with pathsec_open(f"{tab_dir}/weights.txt", "w", context=ctx) as f:
         f.write(f"{menc.list2txt(map(repr, wgt.tolist()))}")
-    with open(f"{tab_dir}/mapping.tab", "w") as f:
+    with pathsec_open(f"{tab_dir}/mapping.tab", "w", context=ctx) as f:
         f.write(f"{menc.tupdict2tab(mpg)}")
-    with open(f"{tab_dir}/labels.txt", "w") as f:
+    with pathsec_open(f"{tab_dir}/labels.txt", "w", context=ctx) as f:
         f.write(f"{menc.list2txt(lab)}")
-    with open(f"{tab_dir}/alwayson.tab", "w") as f:
+    with pathsec_open(f"{tab_dir}/alwayson.tab", "w", context=ctx) as f:
         f.write(f"{menc.ivdict2tab(aon)}")
 
 

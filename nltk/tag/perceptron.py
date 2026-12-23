@@ -19,6 +19,9 @@ from tempfile import gettempdir
 
 from nltk import jsontags
 from nltk.data import FileSystemPathPointer, find, open_datafile
+from nltk.pathsec import _fd_realpath
+from nltk.pathsec import open as pathsec_open
+from nltk.pathsec import validate_path
 from nltk.tag.api import TaggerI
 
 
@@ -89,6 +92,22 @@ def _open_private_model_dir(loc):
         os.close(fd)
         raise
     return fd
+
+
+def _validate_name_component(value, what):
+    """Refuse a model-name component that is not a single plain name part.
+
+    ``lang`` is interpolated into the trained-model directory and file names
+    (``averaged_perceptron_tagger_<lang>...``). A path separator or NUL in it
+    would let those names step out of the (validated) save directory -- e.g.
+    relative to the pinned directory descriptor -- so it is refused before
+    anything is created (GHSA-8mgp-746c-j5xp).
+    """
+    text = str(value)
+    if "\0" in text or "/" in text or "\\" in text:
+        raise ValueError(
+            f"Invalid {what} {value!r}: must not contain a path separator or NUL"
+        )
 
 
 try:
@@ -174,13 +193,25 @@ class AveragedPerceptron:
             self.weights[feat] = new_feat_weights
 
     def save(self, path):
-        """Save the model weights as json"""
-        with open(path, "w") as fout:
+        """Save the model weights as json.
+
+        ``path`` is caller-supplied, so the write goes through the pathsec
+        sandbox: a destination outside the allowed NLTK data roots (or a symlink
+        planted at one) is refused before any bytes are written, instead of the
+        builtin ``open`` that made this an arbitrary-file write
+        (GHSA-8mgp-746c-j5xp).
+        """
+        with pathsec_open(path, "w", context="AveragedPerceptron.save") as fout:
             return json.dump(self.weights, fout)
 
     def load(self, path):
-        """Load the json model weights."""
-        with open(path) as fin:
+        """Load the json model weights.
+
+        The read is sandboxed for the same reason as :meth:`save`: a model path
+        outside the allowed roots is refused rather than read back to the caller
+        (GHSA-8mgp-746c-j5xp).
+        """
+        with pathsec_open(path, context="AveragedPerceptron.load") as fin:
             self.weights = json.load(fin)
 
     def encode_json_obj(self):
@@ -329,9 +360,37 @@ class PerceptronTagger(TaggerI):
         if save_loc is not None:
             self.save_to_json(lang=self.lang, loc=save_loc)
 
+    def _is_default_save_dir(self, loc):
+        """True if *loc* is this tagger's own default trained-model directory.
+
+        ``save_dir`` is derived by the tagger itself (system temp dir + fixed
+        tagger name), not taken from the caller, and its shared-temp squat risk
+        is handled by :func:`_open_private_model_dir`. It is the one location
+        outside the NLTK data roots a trained model may be saved to and read
+        back from; any other location is caller-chosen and must pass the pathsec
+        sandbox (GHSA-8mgp-746c-j5xp).
+        """
+        try:
+            _validate_name_component(self.lang, "language code")
+            return os.path.abspath(os.fspath(loc)) == os.path.abspath(self.save_dir)
+        except (TypeError, ValueError):
+            return False
+
     def save_to_json(self, lang="xxx", loc=None):
+        # ``lang`` becomes part of every model file name: refuse a separator in
+        # it before any directory is created (GHSA-8mgp-746c-j5xp).
+        _validate_name_component(lang, "language code")
         if not loc:
             loc = self.save_dir
+        # A caller-supplied ``loc`` is otherwise an unbounded write primitive:
+        # the code below creates the directory (and its parents) anywhere
+        # writable and writes the model into it. Only the tagger's own default
+        # ``save_dir`` may live outside the NLTK data roots; any other location
+        # must pass the pathsec sandbox before anything is created
+        # (GHSA-8mgp-746c-j5xp).
+        default_dir = self._is_default_save_dir(loc)
+        if not default_dir:
+            validate_path(loc, context="PerceptronTagger.save_to_json")
         # On POSIX the default TRAINED_TAGGER_PATH is a shared, world-writable
         # temp dir (/tmp) and the save dir is a *guessable* name in it, so a
         # local attacker can pre-plant or race a symlink at ``loc``. A plain
@@ -342,19 +401,34 @@ class PerceptronTagger(TaggerI):
         # to (CWE-59/377/378).
         #
         # On Windows ``%TEMP%`` is per-user and ACL-protected (no such squat), and
-        # ``os.open`` cannot open a directory as a descriptor there, so use a
-        # plain create + write.
+        # ``os.open`` cannot open a directory as a descriptor there, so create
+        # the directory and write each file by name through pathsec.open.
         if os.name != "posix":
             os.makedirs(loc, exist_ok=True)
-            _authorize_private_dir(loc)
+            if default_dir:
+                _authorize_private_dir(loc)
             for param, json_file in zip(self.encode_json_obj(), self.param_files(lang)):
-                with open(path_join(loc, json_file), "w") as fout:
+                with pathsec_open(
+                    path_join(loc, json_file),
+                    "w",
+                    context="PerceptronTagger.save_to_json",
+                ) as fout:
                     json.dump(param, fout)
             return
 
         dir_fd = _open_private_model_dir(loc)
         try:
-            _authorize_private_dir(loc)
+            if default_dir:
+                _authorize_private_dir(loc)
+            else:
+                # Validate where the descriptor actually landed, not the string,
+                # so an intermediate directory swapped for a symlink after the
+                # check above cannot redirect the write outside the sandbox.
+                landed = _fd_realpath(dir_fd)
+                validate_path(
+                    landed if landed is not None else os.path.realpath(loc),
+                    context="PerceptronTagger.save_to_json",
+                )
 
             # Write each model file relative to the pinned directory fd (where
             # supported) with O_NOFOLLOW (0600), so neither the dir nor the file
@@ -394,9 +468,17 @@ class PerceptronTagger(TaggerI):
 
         # A trained model saved under the (private) system-temp trained-tagger
         # dir lives outside nltk_data; authorize that specific private directory
-        # so it can be read back under the pathsec sandbox.
+        # so it can be read back under the pathsec sandbox. Only this tagger's
+        # own default ``save_dir`` is authorized: any other caller-chosen
+        # location must already be inside the sandbox, otherwise passing it here
+        # would widen the sandbox to an arbitrary private directory
+        # (GHSA-8mgp-746c-j5xp).
         loc_path = getattr(loc, "path", None)
-        if loc_path and os.path.isdir(loc_path):
+        if (
+            loc_path
+            and os.path.isdir(loc_path)
+            and self._is_default_save_dir(loc_path)
+        ):
             _authorize_private_dir(loc_path)
 
         def load_param(json_file):

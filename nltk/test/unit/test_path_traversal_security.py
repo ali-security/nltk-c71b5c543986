@@ -346,9 +346,14 @@ class TestPerceptronSaveSquat:
         t.classes = {"NN", "DT"}
         return t
 
-    def test_benign_save_is_private_and_roundtrips(self):
-        base = tempfile.mkdtemp()
-        loc = os.path.join(base, "model_dir")
+    # Each case is staged under pytest's tmp_path, which the test conftest
+    # registers as an allowed data root: a caller-supplied save location must
+    # pass the pathsec sandbox (GHSA-8mgp-746c-j5xp), and Linux ``/tmp`` itself
+    # is deliberately not trusted, so a bare mkdtemp() dir would be refused by
+    # the sandbox before these squat checks are even reached.
+
+    def test_benign_save_is_private_and_roundtrips(self, tmp_path):
+        loc = os.path.join(str(tmp_path), "model_dir")
         t = self._tagger()
         t.save_to_json(lang="eng", loc=loc)
         files = os.listdir(loc)
@@ -357,11 +362,17 @@ class TestPerceptronSaveSquat:
             # written model must not be group-/world-readable (CWE-377/378)
             assert (os.stat(os.path.join(loc, f)).st_mode & 0o077) == 0
 
-    def test_symlinked_save_location_is_refused(self):
+        from nltk.tag.perceptron import PerceptronTagger
+
+        t2 = PerceptronTagger(lang="eng", loc=loc)
+        assert t2.model.weights == t.model.weights
+        assert t2.tagdict == t.tagdict
+
+    def test_symlinked_save_location_is_refused(self, tmp_path):
         # The default save dir is a guessable name in a shared temp dir; a local
         # attacker who pre-plants a symlink there must not capture/redirect the
         # model write.
-        base = tempfile.mkdtemp()
+        base = str(tmp_path)
         victim = os.path.join(base, "attacker_dir")
         os.makedirs(victim)
         squat = os.path.join(base, "squat")
@@ -370,10 +381,10 @@ class TestPerceptronSaveSquat:
             self._tagger().save_to_json(lang="eng", loc=squat)
         assert not os.listdir(victim), "write leaked through the symlink"
 
-    def test_world_writable_save_location_is_refused(self):
+    def test_world_writable_save_location_is_refused(self, tmp_path):
         # A pre-existing real dir at the guessable name that is world-writable
         # (an attacker could drop files in it / read the model back) is refused.
-        base = tempfile.mkdtemp()
+        base = str(tmp_path)
         loc = os.path.join(base, "shared")
         os.makedirs(loc)
         os.chmod(loc, 0o777)
@@ -417,3 +428,286 @@ class TestBcp47EntitySafeParse:
         tree = safe_parse(io.BytesIO(benign.encode()))
         subs = list(tree.iterfind("subdivisions/subdivision"))
         assert len(subs) == 1 and subs[0].text == "California"
+
+
+# ==========================================================================
+# 5. Model-artifact APIs must honour the pathsec sandbox
+#    (CVE-2026-81726 / GHSA-8mgp-746c-j5xp, CWE-22/59/73)
+# ==========================================================================
+#
+# TransitionParser.train/parse, AveragedPerceptron.save/load,
+# PerceptronTagger.save_to_json and save_maxent_params used the builtin open()
+# on caller-chosen model paths, so with pathsec enforcement on they still read
+# or wrote files outside the allowed roots. Each exploit below is paired with
+# the in-root negative control on the same API.
+
+_GOLD_SENT = """
+Economic  JJ     2      ATT
+news  NN     3       SBJ
+has       VBD       0       ROOT
+little      JJ      5       ATT
+effect   NN     3       OBJ
+on     IN      5       ATT
+financial       JJ       8       ATT
+markets    NNS      6       PC
+.    .      3       PU
+"""
+
+
+@pytest.fixture
+def restricted_sandbox(tmp_path, monkeypatch):
+    """An ENFORCE-mode sandbox whose only allowed root is ``<tmp>/root``.
+
+    ``outside`` is a sibling of ``root``. The allowed roots are pinned rather
+    than inherited because the system temp dir is auto-trusted on macOS and
+    Windows, so ``outside`` is outside every allowed root on every platform.
+    """
+    from pathlib import Path
+
+    import nltk.pathsec as P
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    pinned = {Path(str(root)).resolve()}
+    monkeypatch.setattr(P, "ENFORCE", True)
+    monkeypatch.setattr(P, "_get_allowed_roots", lambda: pinned)
+    return str(root), str(outside)
+
+
+class TestModelArtifactSandbox:
+    def _tagger(self, lang="eng"):
+        from nltk.tag.perceptron import PerceptronTagger
+
+        t = PerceptronTagger(load=False, lang=lang)
+        t.model.weights = {"feat": {"NN": 1.0}}
+        t.tagdict = {"the": "DT"}
+        t.classes = {"NN", "DT"}
+        return t
+
+    # -- AveragedPerceptron.save / load ------------------------------------
+
+    def test_averaged_perceptron_save_outside_root_is_refused(
+        self, restricted_sandbox
+    ):
+        from nltk.tag.perceptron import AveragedPerceptron
+
+        root, outside = restricted_sandbox
+        target = os.path.join(outside, "weights.json")
+        with pytest.raises(PermissionError):
+            AveragedPerceptron({"bias": {"NN": 1.0}}).save(target)
+        assert not os.path.exists(target), "model written outside the sandbox"
+
+    def test_averaged_perceptron_save_does_not_overwrite_outside_file(
+        self, restricted_sandbox
+    ):
+        from nltk.tag.perceptron import AveragedPerceptron
+
+        root, outside = restricted_sandbox
+        victim = os.path.join(outside, "victim.txt")
+        with open(victim, "w") as fh:
+            fh.write("ORIG")
+        with pytest.raises(PermissionError):
+            AveragedPerceptron({"bias": {"NN": 1.0}}).save(victim)
+        with open(victim) as fh:
+            assert fh.read() == "ORIG", "outside file was overwritten"
+
+    def test_averaged_perceptron_load_outside_root_is_refused(
+        self, restricted_sandbox
+    ):
+        from nltk.tag.perceptron import AveragedPerceptron
+
+        root, outside = restricted_sandbox
+        secret = os.path.join(outside, "secret.json")
+        with open(secret, "w") as fh:
+            fh.write('{"bias": {"TOP-SECRET": 1.0}}')
+        model = AveragedPerceptron()
+        with pytest.raises(PermissionError):
+            model.load(secret)
+        assert model.weights == {}, "outside file was read back"
+
+    def test_averaged_perceptron_in_root_roundtrip(self, restricted_sandbox):
+        from nltk.tag.perceptron import AveragedPerceptron
+
+        root, outside = restricted_sandbox
+        path = os.path.join(root, "weights.json")
+        AveragedPerceptron({"bias": {"NN": 1.0}}).save(path)
+        model = AveragedPerceptron()
+        model.load(path)
+        assert model.weights == {"bias": {"NN": 1.0}}
+
+    # -- PerceptronTagger.save_to_json / load_from_json --------------------
+
+    def test_save_to_json_outside_root_is_refused(self, restricted_sandbox):
+        root, outside = restricted_sandbox
+        loc = os.path.join(outside, "deep", "model_dir")
+        with pytest.raises(PermissionError):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+        # Refused before anything is created -- not even the parent chain.
+        assert not os.path.exists(os.path.join(outside, "deep"))
+
+    def test_save_to_json_into_existing_outside_dir_is_refused(
+        self, restricted_sandbox
+    ):
+        root, outside = restricted_sandbox
+        with pytest.raises(PermissionError):
+            self._tagger().save_to_json(lang="eng", loc=outside)
+        assert not os.listdir(outside), "model written outside the sandbox"
+
+    def test_save_to_json_traversal_loc_is_refused(self, restricted_sandbox):
+        root, outside = restricted_sandbox
+        loc = os.path.join(root, os.pardir, "outside", "model_dir")
+        with pytest.raises((PermissionError, ValueError)):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+        assert not os.listdir(outside), "model written outside the sandbox"
+
+    @pytest.mark.parametrize(
+        "lang", ["../../escape", "..\\..\\escape", "/escape", "e\0ng"]
+    )
+    def test_save_to_json_separator_in_lang_is_refused(self, restricted_sandbox, lang):
+        # ``lang`` is interpolated into every model file name; a separator in
+        # it would step the write out of the validated directory.
+        root, outside = restricted_sandbox
+        loc = os.path.join(root, "model_dir")
+        with pytest.raises(ValueError):
+            self._tagger().save_to_json(lang=lang, loc=loc)
+        assert not os.path.exists(loc), "directory created before lang was checked"
+
+    def test_separator_in_tagger_lang_does_not_trust_default_dir(
+        self, restricted_sandbox
+    ):
+        # The default save_dir is derived from the constructor ``lang``; a
+        # separator there must not turn it into a trusted out-of-root location.
+        root, outside = restricted_sandbox
+        t = self._tagger(lang=os.path.join(os.pardir, os.pardir, "escape"))
+        with pytest.raises((PermissionError, ValueError)):
+            t.save_to_json(lang="eng")
+
+    def test_save_to_json_in_root_roundtrip(self, restricted_sandbox):
+        from nltk.tag.perceptron import PerceptronTagger
+
+        root, outside = restricted_sandbox
+        loc = os.path.join(root, "model_dir")
+        t = self._tagger()
+        t.save_to_json(lang="eng", loc=loc)
+        t2 = PerceptronTagger(lang="eng", loc=loc)
+        assert t2.model.weights == t.model.weights
+        assert t2.tagdict == t.tagdict
+        assert t2.classes == t.classes
+
+    def test_load_from_json_does_not_authorize_outside_dir(
+        self, restricted_sandbox, monkeypatch
+    ):
+        # Loading from a caller-chosen private dir outside the sandbox must not
+        # quietly register that dir as a data root (which would widen the
+        # sandbox for every later file access) nor read the model back.
+        import nltk.data
+        from nltk.tag.perceptron import PerceptronTagger
+
+        root, outside = restricted_sandbox
+        monkeypatch.setattr(nltk.data, "path", list(nltk.data.path))
+        for name in PerceptronTagger(load=False).param_files("eng"):
+            with open(os.path.join(outside, name), "w") as fh:
+                fh.write('["TOP-SECRET"]' if "classes" in name else "{}")
+        with pytest.raises(PermissionError):
+            PerceptronTagger(lang="eng", loc=outside)
+        known = [os.path.realpath(str(p)) for p in nltk.data.path]
+        assert os.path.realpath(outside) not in known, "sandbox was widened"
+
+    # -- save_maxent_params ------------------------------------------------
+
+    def _maxent_params(self):
+        numpy = pytest.importorskip("numpy")
+
+        wgt = numpy.array([0.5, -1.25])
+        mpg = {("f", "v", "A"): 0, ("f", "v", "B"): 1}
+        lab = ["A", "B"]
+        aon = {"A": 0}
+        return wgt, mpg, lab, aon
+
+    def test_save_maxent_params_outside_root_is_refused(self, restricted_sandbox):
+        from nltk.classify.maxent import save_maxent_params
+
+        root, outside = restricted_sandbox
+        tab_dir = os.path.join(outside, "maxent_tab")
+        with pytest.raises(PermissionError):
+            save_maxent_params(*self._maxent_params(), tab_dir=tab_dir)
+        assert not os.path.exists(tab_dir), "tab dir created outside the sandbox"
+
+    def test_save_maxent_params_into_existing_outside_dir_is_refused(
+        self, restricted_sandbox
+    ):
+        from nltk.classify.maxent import save_maxent_params
+
+        root, outside = restricted_sandbox
+        with pytest.raises(PermissionError):
+            save_maxent_params(*self._maxent_params(), tab_dir=outside)
+        assert not os.listdir(outside), "maxent params written outside the sandbox"
+
+    def test_save_maxent_params_in_root_roundtrip(self, restricted_sandbox):
+        from nltk.classify.maxent import load_maxent_params, save_maxent_params
+        from nltk.data import FileSystemPathPointer
+
+        root, outside = restricted_sandbox
+        tab_dir = os.path.join(root, "maxent_tab")
+        wgt, mpg, lab, aon = self._maxent_params()
+        save_maxent_params(wgt, mpg, lab, aon, tab_dir=tab_dir)
+        assert sorted(os.listdir(tab_dir)) == [
+            "alwayson.tab",
+            "labels.txt",
+            "mapping.tab",
+            "weights.txt",
+        ]
+        wgt2, mpg2, lab2, aon2 = load_maxent_params(FileSystemPathPointer(tab_dir))
+        assert list(wgt2) == list(wgt)
+        # strip(): the tab files are written in text mode (CRLF on Windows).
+        assert [x.strip() for x in lab2] == lab
+
+    # -- TransitionParser.train / parse ------------------------------------
+
+    def test_transitionparser_parse_outside_root_is_refused(
+        self, restricted_sandbox
+    ):
+        from nltk.parse import DependencyGraph
+        from nltk.parse.transitionparser import TransitionParser
+
+        root, outside = restricted_sandbox
+        model = os.path.join(outside, "tp.model")
+        with open(model, "wb") as fh:
+            fh.write(b"not-a-pickle")
+        parser = TransitionParser(TransitionParser.ARC_STANDARD)
+        with pytest.raises(PermissionError):
+            parser.parse([DependencyGraph(_GOLD_SENT)], model)
+
+    def test_transitionparser_train_outside_root_is_refused(
+        self, restricted_sandbox
+    ):
+        pytest.importorskip("numpy")
+        pytest.importorskip("scipy")
+        pytest.importorskip("sklearn")
+
+        from nltk.parse import DependencyGraph
+        from nltk.parse.transitionparser import TransitionParser
+
+        root, outside = restricted_sandbox
+        model = os.path.join(outside, "tp.model")
+        parser = TransitionParser(TransitionParser.ARC_STANDARD)
+        with pytest.raises(PermissionError):
+            parser.train([DependencyGraph(_GOLD_SENT)], model, verbose=False)
+        assert not os.path.exists(model), "model written outside the sandbox"
+
+    def test_transitionparser_in_root_roundtrip(self, restricted_sandbox):
+        pytest.importorskip("numpy")
+        pytest.importorskip("scipy")
+        pytest.importorskip("sklearn")
+
+        from nltk.parse import DependencyGraph
+        from nltk.parse.transitionparser import TransitionParser
+
+        root, outside = restricted_sandbox
+        model = os.path.join(root, "tp.model")
+        gold = DependencyGraph(_GOLD_SENT)
+        parser = TransitionParser(TransitionParser.ARC_STANDARD)
+        parser.train([gold], model, verbose=False)
+        assert len(parser.parse([gold], model)) == 1
